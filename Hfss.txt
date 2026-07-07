@@ -1,0 +1,154 @@
+﻿"""
+Export CPW cross-section E-field components from HFSS to .fld files
+for TFLN overlap integral computation in MATLAB.
+
+
+Propagation along x -> cross section is the y-z plane at x = X_CUT_PLANE.
+x-cut TFLN / TE mode -> Ey is the component that couples through r33.
+
+
+Requires: pip install pyaedt   (namespace: ansys.aedt.core)
+Run with the HFSS project open in a live AEDT session.
+"""
+
+
+import json
+import os
+from ansys.aedt.core import Hfss
+
+
+# ----------------------- CONFIG -----------------------------------------
+PROJECT_NAME   = None            # None = active project in running session
+DESIGN_NAME    = None            # None = active design
+AEDT_VERSION   = "2026.1"
+
+
+SETUP_SWEEP    = "Setup1 : LastAdaptive"   # or "Setup1 : Sweep1"
+FREQ           = "10GHz"                   # evaluation frequency
+PHASE          = "0deg"
+
+
+# Cross-section plane (model units assumed um here -- match your model!)
+UNITS          = "um"
+X_CUT_PLANE    = 0.0             # fixed x location of the cross section
+
+
+# y-z export window (cover optical mode + some margin)
+Y_MIN, Y_MAX   = -8.0, 8.0
+Z_MIN, Z_MAX   = -3.0, 3.0
+DY, DZ         = 0.05, 0.025     # 50 nm / 25 nm; refine vertically through the film
+
+
+# Components to export: Ey drives r33 for x-cut; Ez optional for sanity/z-cut
+COMPONENTS     = {"Ey": "ScalarY", "Ez": "ScalarZ"}
+
+
+# Polyline in the HFSS model crossing one gap (for V normalization)
+GAP_LINE_NAME  = "gap_line"
+
+
+OUT_DIR        = r"C:\temp\tfln_export"
+# -------------------------------------------------------------------------
+
+
+os.makedirs(OUT_DIR, exist_ok=True)
+
+
+hfss = Hfss(
+    project=PROJECT_NAME,
+    design=DESIGN_NAME,
+    version=AEDT_VERSION,
+    new_desktop=False,          # attach to running session
+    non_graphical=False,
+)
+
+
+ofr = hfss.ofieldsreporter
+variations = ["Freq:=", FREQ, "Phase:=", PHASE]
+
+
+grid_start = [f"{X_CUT_PLANE}{UNITS}", f"{Y_MIN}{UNITS}", f"{Z_MIN}{UNITS}"]
+grid_stop  = [f"{X_CUT_PLANE}{UNITS}", f"{Y_MAX}{UNITS}", f"{Z_MAX}{UNITS}"]
+grid_step  = [f"0{UNITS}",             f"{DY}{UNITS}",    f"{DZ}{UNITS}"]
+
+
+
+
+def export_component(component_op, part_op, filename):
+    """Push E -> scalar component -> Re/Im onto calc stack, export on grid."""
+    ofr.CalcStack("clear")
+    ofr.EnterQty("E")
+    ofr.CalcOp(component_op)     # ScalarY / ScalarZ
+    ofr.CalcOp(part_op)          # Real / Imag
+    ofr.ExportOnGrid(
+        filename,
+        grid_start, grid_stop, grid_step,
+        SETUP_SWEEP,
+        variations,
+        True,                    # include grid points in file
+        "Cartesian",
+        ["0" + UNITS] * 3,       # grid coordinate system offset
+        False,
+    )
+    print(f"  wrote {filename}")
+
+
+
+
+def gap_voltage(part_op):
+    """Line-integrate E tangentially along GAP_LINE_NAME. Returns float (V)."""
+    ofr.CalcStack("clear")
+    ofr.EnterQty("E")
+    ofr.CalcOp(part_op)          # Real or Imag first: integrate a real scalar
+    ofr.EnterLine(GAP_LINE_NAME)
+    ofr.CalcOp("Tangent")
+    ofr.CalcOp("Integrate")
+    ofr.ClcEval(SETUP_SWEEP, variations)
+    return float(ofr.GetTopEntryValue(SETUP_SWEEP, variations)[0])
+
+
+
+
+# ---- Export field components --------------------------------------------
+exported = {}
+for comp_name, scalar_op in COMPONENTS.items():
+    print(f"Exporting {comp_name}...")
+    files = {}
+    for part in ("Real", "Imag"):
+        fname = os.path.join(OUT_DIR, f"{comp_name}_{part.lower()}.fld")
+        export_component(scalar_op, part, fname)
+        files[part.lower()] = fname
+    exported[comp_name] = files
+
+
+# ---- Gap voltage for normalization ---------------------------------------
+print("Computing gap voltage (line integral of E_t)...")
+v_re = gap_voltage("Real")
+v_im = gap_voltage("Imag")
+v_mag = (v_re**2 + v_im**2) ** 0.5
+print(f"  V_gap = {v_re:+.6e} {v_im:+.6e}j  (|V| = {v_mag:.6e} V)")
+
+
+# ---- Metadata for the MATLAB side ----------------------------------------
+meta = {
+    "setup": SETUP_SWEEP,
+    "freq": FREQ,
+    "phase": PHASE,
+    "units": UNITS,
+    "x_plane": X_CUT_PLANE,
+    "grid": {"y": [Y_MIN, Y_MAX, DY], "z": [Z_MIN, Z_MAX, DZ]},
+    "n_points": {
+        "ny": round((Y_MAX - Y_MIN) / DY) + 1,
+        "nz": round((Z_MAX - Z_MIN) / DZ) + 1,
+    },
+    "files": exported,
+    "V_gap": {"re": v_re, "im": v_im, "mag": v_mag},
+    "field_units": "V/m at the excitation set in Edit Sources; "
+                   "divide by V_gap for field-per-volt",
+}
+with open(os.path.join(OUT_DIR, "export_meta.json"), "w") as f:
+    json.dump(meta, f, indent=2)
+
+
+print(f"Done. Metadata in {os.path.join(OUT_DIR, 'export_meta.json')}")
+hfss.release_desktop(close_projects=False, close_desktop=False)
