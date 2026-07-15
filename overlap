@@ -1,0 +1,134 @@
+%% TFLN CPW modulator: overlap integral and Vpi*L
+% Inputs:
+%   - Ey_rf : complex RF Ey on (y_rf, z_rf) grid [V/m], normalized to 1 V
+%             applied across the gap (i.e., already divided by V_gap)
+%   - Eopt  : optical mode field on (y_opt, z_opt) grid, from mode solver.
+%             For x-cut / TE, use the dominant transverse E component (Ey
+%             in this coordinate frame). Normalization arbitrary.
+% Coordinate frames of the two solvers MUST be aligned (same y,z origin
+% and orientation) -- see alignment offsets below.
+
+clear; clc;
+
+% ------------------------- CONFIG ----------------------------------------
+lambda0 = 1550e-9;          % vacuum wavelength [m]
+n_e     = 2.138;            % extraordinary index of LN at 1550 nm
+r33     = 30.8e-12;         % [m/V]  (bulk value; TFLN often 27-31 pm/V)
+push_pull = true;           % both arms driven differentially
+
+% Alignment: offsets to map optical-solver coords -> HFSS global coords
+% (e.g., optical solver centered on waveguide at y=0, waveguide actually
+%  at y = 5.8 um, z = 167.2 um in HFSS coordinates)
+y_offset = 5.8e-6;          % [m]
+z_offset = 167.2e-6;        % [m]
+
+% --------------------- LOAD FIELDS ---------------------------------------
+% RF field (from the earlier export pipeline), SI units:
+%   y_rf [Nyr x 1], z_rf [Nzr x 1], Ey_rf [Nzr x Nyr] complex, V/m per volt
+load('rf_field.mat', 'y_rf', 'z_rf', 'Ey_rf');
+
+% Optical mode:
+%   y_opt [Nyo x 1], z_opt [Nzo x 1], Eopt [Nzo x Nyo] (real or complex)
+load('optical_mode.mat', 'y_opt', 'z_opt', 'Eopt');
+
+% Map optical grid into HFSS coordinates
+y_o = y_opt(:) + y_offset;
+z_o = z_opt(:) + z_offset;
+
+% --------------------- SANITY: RF FIELD REALNESS -------------------------
+resid = max(abs(imag(Ey_rf(:)))) / max(abs(real(Ey_rf(:))));
+fprintf('RF field imag/real residual: %.3g\n', resid);
+if resid > 0.05
+    warning(['Imaginary residual > 5%% -- check V_gap normalization ' ...
+             'before trusting the result.']);
+end
+Ey_rf_r = real(Ey_rf);      % justified only after the check above
+
+% --------------------- INTERPOLATE RF ONTO OPTICAL GRID ------------------
+% RF field is smooth on the optical mesh scale -> interpolate RF, not mode.
+F = griddedInterpolant({z_rf(:), y_rf(:)}, Ey_rf_r, 'linear', 'none');
+[ZO, YO] = ndgrid(z_o, y_o);
+Ey_on_opt = F(ZO, YO);
+
+% Points outside the RF export window come back NaN -- fail loudly if the
+% optical mode actually extends there:
+outside = isnan(Ey_on_opt);
+I_opt = abs(Eopt).^2;
+frac_outside = sum(I_opt(outside)) / sum(I_opt(:));
+fprintf('Optical intensity outside RF window: %.3g%%\n', 100*frac_outside);
+if frac_outside > 1e-3
+    warning('RF export window clips the optical mode -- enlarge and re-export.');
+end
+Ey_on_opt(outside) = 0;
+
+% --------------------- OVERLAP INTEGRAL ----------------------------------
+% F_ov = <Ey_rf>_mode = ∫∫ Ey_rf |Eopt|^2 dA / ∫∫ |Eopt|^2 dA   [V/m per V]
+num   = trapz(z_o, trapz(y_o, Ey_on_opt .* I_opt, 2), 1);
+den   = trapz(z_o, trapz(y_o, I_opt,             2), 1);
+F_ov  = num / den;
+fprintf('Mode-averaged RF field: %.4g V/m per volt\n', F_ov);
+
+% Dimensionless overlap factor Gamma (conventional, gap-referenced):
+% requires the electrode gap width for the "uniform field" reference
+g = 5e-6;                                   % gap width [m] -- set yours
+Gamma = F_ov * g;                           % since E_uniform = V/g at V=1
+fprintf('Gamma (gap-referenced): %.3f\n', Gamma);
+
+% --------------------- PHASE EFFICIENCY AND VPI*L ------------------------
+% Index change per volt (x-cut, TE, r33):
+dn_per_V = 0.5 * n_e^3 * r33 * F_ov;        % [1/V]
+fprintf('dn_eff/dV = %.4g /V\n', dn_per_V);
+
+% Phase per volt per length:
+dphi_per_V_per_m = (2*pi/lambda0) * dn_per_V;   % [rad/(V*m)]
+
+arms = 1 + push_pull;                        % 1 or 2
+VpiL = pi / (dphi_per_V_per_m * arms);       % [V*m]
+fprintf('Vpi*L (%s) = %.3f V*cm\n', ...
+    ternary(push_pull,'push-pull','single arm'), VpiL*100);
+
+% --------------------- DIAGNOSTIC PLOTS ----------------------------------
+figure;
+subplot(1,3,1);
+imagesc(y_o*1e6, z_o*1e6, Ey_on_opt); axis xy equal tight; colorbar;
+title('E_y^{RF} (V/m per V)'); xlabel('y (\mum)'); ylabel('z (\mum)');
+subplot(1,3,2);
+imagesc(y_o*1e6, z_o*1e6, I_opt/max(I_opt(:))); axis xy equal tight; colorbar;
+title('|E_{opt}|^2 (norm)'); xlabel('y (\mum)');
+subplot(1,3,3);
+integrand = Ey_on_opt .* I_opt / den;
+imagesc(y_o*1e6, z_o*1e6, integrand); axis xy equal tight; colorbar;
+title('Overlap integrand'); xlabel('y (\mum)');
+
+function out = ternary(c, a, b)
+    if c, out = a; else, out = b; end
+end
+The decisions embedded in there, so you can audit them against your conventions:
+Sign. F_ov (and hence Γ) can come out negative depending on which gap you exported and the port's phase reference. Physically meaningless for Vπ·L magnitude — take abs at the end if you like — but keep the sign until you assemble the push-pull pair: if you ever compute both arms explicitly, the correct combination is Γ₁ − Γ₂ (opposite-sign fields in the two gaps → contributions add). The arms = 2 shortcut assumes perfect antisymmetry, which your symmetry-plane model guarantees.
+Weighting by |E_opt|². This is the standard scalar approximation — weighting by the dominant TE component's intensity. The rigorous vectorial version weights by the full modal power density and includes only the Ex_opt (TE) component squared in the numerator with the n⁴ factor from the permittivity perturbation. For a well-confined TFLN ridge TE mode the difference is a couple percent; if your mode solver exports all components, the upgrade is swapping I_opt in the numerator for |Eopt_dominant|² and the denominator for the full Σ|E|² — worth doing at the end, not worth blocking on.
+Γ vs. F_ov. Note Γ as conventionally defined needs the gap width g and is really just a reporting convention (E_uniform = V/g reference). The quantity that actually determines Vπ·L is F_ov — field per volt averaged over the mode — and it's g-free. If you compare Γ against literature, make sure the paper's g convention matches (some use electrode gap, some use waveguide-center-to-electrode distance; this is a classic source of "my Γ doesn't match the paper" confusion).
+r33 value. 30.8 pm/V is the bulk clamped value; measured TFLN devices often back out 27–31 depending on film quality and frequency (clamped vs. unclamped matters below ~10 MHz, clamped at your RF frequencies). Your computed Vπ·L carries that uncertainty linearly — worth quoting the r33 you assumed alongside the result.
+The alignment offsets are the most likely silent error in this whole calculation. A 200 nm misalignment of the optical mode within the gap shifts F_ov by a few percent (more if the waveguide sits near an electrode edge where the field gradient is steep). The middle diagnostic plot exists for exactly this: overlay it mentally on the first — the mode blob should sit within the gap at the position matching your fabricated layout, not centered on the gap by accident of coordinate convention. If you have the layout GDS coordinates, derive y_offset from those rather than eyeballing.
+Sanity anchor for the final number: x-cut TFLN CPW modulators with few-µm gaps land around 2–3 V·cm push-pull. If you're at 0.2 or 20, the first suspects are the factor-of-2 conventions (push-pull, the ½ in Δn, gap vs. F_ov) and the volts normalization — all linear factors, all enumerable in ten minutes against the printout lines the script emits.Are the offsets based on the center of the waveguide or the edgeNeither, inherently — the offsets are whatever vector maps your optical solver's origin into HFSS global coordinates. What that corresponds to physically depends entirely on where your mode solver put (0,0), and that's the thing to check rather than assume:
+
+Lumerical MODE / FDE: the origin is wherever your simulation region was centered when you drew it — often the waveguide center if you built it that way, but nothing enforces it. Check the actual coordinate vectors you exported: if y_opt runs symmetric (−3…+3 µm), your structure was probably centered; if it runs 0…6, the origin is at the region's corner or edge.
+Homebrew / femwell / empy-style solvers: frequently the origin is the corner of the computational window, or the substrate interface for z.
+COMSOL: the geometry's global frame, which could be anything.
+
+So the operational definition: pick one physical landmark that exists in both models, find its coordinates in each, and difference them. The landmark I'd use is not the waveguide at all — it's the electrode gap edges, because they're sharp, unambiguous, and visible in both datasets:
+
+In HFSS: the signal electrode's gap-side face is at some global y (read it off the bounding box, or off your exported field — the field magnitude spikes at the metal edge, so y_rf at the |Ey| maximum locates the edge to within a grid step).
+In your optical model: you built the same cross-section geometry to compute the mode, so the same electrode edge (or, if the optical sim doesn't include the metal, the waveguide position relative to where the metal would be per the layout) has a known coordinate in the optical frame.
+y_offset = y_HFSS(landmark) − y_opt(landmark).
+
+Same for z, where the natural landmark is the film top or bottom surface — sharp in both models (in HFSS it's in your stackup coordinates, e.g., the ~167 µm neighborhood; in the optical solver it's wherever you put the film).
+Why I'd avoid "waveguide center" as the reference even though it's the intuitive choice: for a ridge, "center" is ambiguous by half the sidewall-angle-dependent width difference between top and bottom of the ridge, and if the HFSS model omits the optical ridge entirely (common — it's electrically negligible), the waveguide doesn't exist in the HFSS frame except via layout coordinates. The electrode edges and film surfaces exist crisply in both.
+Two checks that catch a botched offset immediately:
+
+The third diagnostic plot (overlap integrand): it should peak where the mode is, at a field value consistent with the mid-gap field — if the integrand looks truncated on one side or rides the field spike at an electrode edge when your layout says the waveguide is gap-centered, the y_offset is off.
+Sensitivity scan, which doubles as your alignment-tolerance number: loop the overlap over y_offset ± 0.5 µm in 100 nm steps and plot F_ov vs. offset. Flat-topped curve → alignment uncertainty doesn't matter and you can stop worrying; steep slope → you need the offset to better than the slope allows, get it from the GDS. This is also a number you'll want later anyway — it's exactly the fab misalignment sensitivity of your Vπ.
+Attach the actual mat fileThe user prompt is empty, so I cannot determine the primary language. However, based on the thinking block being in English, here is my summary:
+
+Devised synthetic dataset to validate computational pipelineThe user prompt is empty, so I cannot determine the primary language. However, based on the thinking block being in English, here is my summary:
+
+Devised synthetic dataset to validate computational pipelineThey don't have access to the actual data files, so I can't provide real rf_field.mat or optical_mode.mat files. I should probably create the MATLAB script as a .m file and maybe include a synthetic test .mat file with mock data so they can verify the pipeline works. Generating synthetic field data... I'll generate the .mat files using scipy and replicate the overlap integral computation in numpy to validate the expected Vpi·L values, then provide all three files—the mat files, the numpy validation script, and the MATLAB script itself. I need to make sure the field arrays are saved with the correct [Nz × Ny] ordering that griddedInterpolant expects.Show moreCheck for scipy/numpy to generate .mat filesScriptI'll create synthetic data and save it to MAT files, then validate the computations using NumPy.I can't provide your actual HFSS and mode solver data files, but I'll create a synthetic test dataset with analytic fields and a known Gaussian mode so you can validate the full pipeline end-to-end before using real data. Let me build that along with the script.Generate synthetic RF field and optical mode .mat filesScriptRunning command
